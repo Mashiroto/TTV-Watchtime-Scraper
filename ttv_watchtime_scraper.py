@@ -6,6 +6,11 @@ No extra packages needed (only Python's standard library).
 2. Save the result as a snapshot file at the start of the giveaway.
 3. At the end: scrape again, load the start snapshot as baseline,
    set the minimum hours and click "Calculate giveaway list".
+
+   
+Changelog:
+- 1.0.1: Smaller input boxes, scraping by chanel name, snapshot layout, user profile pop out.
+- 1.0.0: Initial version (Watchtime Leaderboard, snapshot up/download, calculator conditions).
 """
 
 import json
@@ -15,6 +20,7 @@ import time
 import tkinter as tk
 import urllib.error
 import urllib.request
+import webbrowser
 from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
@@ -40,14 +46,10 @@ SORT_OPTIONS = [
 
 # ---------------------------------------------------------------- API ----
 def api_get(path, token):
-    req = urllib.request.Request(
-        API + path,
-        headers={
-            "Authorization": "Bearer " + token,
-            "Accept": "application/json",
-            "User-Agent": "WatchtimeSnapshot/1.0",
-        },
-    )
+    headers = {"Accept": "application/json", "User-Agent": "WatchtimeSnapshot/1.0"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(API + path, headers=headers)
     for attempt in range(4):
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
@@ -57,7 +59,7 @@ def api_get(path, token):
                 time.sleep(2 * (attempt + 1))
                 continue
             if e.code in (401, 403):
-                raise RuntimeError("Token rejected (HTTP %d). Check your JWT token." % e.code)
+                raise RuntimeError("Access denied (HTTP %d). Without a token this only works if the channel's leaderboard is public - otherwise add a JWT token." % e.code)
             raise RuntimeError("HTTP %d: %s" % (e.code, e.reason))
         except urllib.error.URLError as e:
             raise RuntimeError("Network error: %s" % e.reason)
@@ -80,10 +82,15 @@ def read_entry(entry):
 
 def scrape_worker(token, channel_id, q):
     try:
-        if not channel_id:
+        channel_id = channel_id.strip()
+        is_id = len(channel_id) == 24 and all(c in "0123456789abcdefABCDEF" for c in channel_id)
+        if not is_id:
             q.put(("status", "Looking up channel ID..."))
-            me = api_get("/channels/me", token)
-            channel_id = me["_id"]
+            if channel_id:  # a channel name was typed
+                info = api_get("/channels/" + channel_id.lower(), token)
+            else:  # empty -> your own channel (needs token)
+                info = api_get("/channels/me", token)
+            channel_id = info["_id"]
 
         users = {}
         offset, limit, total = 0, 100, None
@@ -102,14 +109,18 @@ def scrape_worker(token, channel_id, q):
                 break
 
             before = len(users)
+            skipped = 0
             for entry in batch:
                 parsed = read_entry(entry)
                 if parsed is None:
+                    if not entry.get("username") and not entry.get("name"):
+                        skipped += 1  # empty/deleted account name -> skip it
+                        continue
                     raise RuntimeError(
                         "Unexpected response format. First entry was:\n%s" % json.dumps(entry)[:300]
                     )
                 users[parsed[0]] = parsed[1]
-            if len(users) == before:  # nothing new -> stop (safety)
+            if len(users) == before and not skipped:  # nothing new -> stop (safety)
                 break
 
             offset += len(batch)
@@ -134,8 +145,8 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Watchtime Snapshot")
-        self.geometry("860x720")
-        self.minsize(760, 600)
+        self.geometry("900x800")
+        self.minsize(920, 700)
         self.configure(bg=BG)
 
         self.current = {}      # username -> minutes (latest scrape / loaded)
@@ -198,14 +209,14 @@ class App(tk.Tk):
         ttk.Label(box, text="JWT token", style="Panel.TLabel").grid(row=0, column=0, sticky="w", pady=4)
         self.token_var = tk.StringVar()
         self.token_entry = ttk.Entry(box, textvariable=self.token_var, show="*")
-        self.token_entry.grid(row=0, column=1, sticky="ew", padx=10)
+        self.token_entry.grid(row=0, column=1, sticky="ew", padx=10, pady=6)
         self.show_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(box, text="Show", variable=self.show_var, command=self._toggle_token).grid(
             row=0, column=2)
 
         ttk.Label(box, text="Channel ID", style="Panel.TLabel").grid(row=1, column=0, sticky="w", pady=4)
         self.channel_var = tk.StringVar()
-        ttk.Entry(box, textvariable=self.channel_var).grid(row=1, column=1, sticky="ew", padx=10)
+        ttk.Entry(box, textvariable=self.channel_var).grid(row=1, column=1, sticky="ew", padx=10, pady=6)
         ttk.Label(box, text="optional - auto-detected", style="Muted.TLabel",
                   background=PANEL).grid(row=1, column=2)
 
@@ -238,18 +249,22 @@ class App(tk.Tk):
         # table
         wrap = ttk.Frame(self)
         wrap.pack(fill="both", expand=True, **pad)
-        cols = ("rank", "user", "time", "minutes")
-        self.tree = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="browse")
+        cols = ("rank", "user", "open", "time", "minutes")
+        self.tree = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="browse", height=6)
         self.tree.heading("rank", text="#")
         self.tree.heading("user", text="Username")
+        self.tree.heading("open", text="")
         self.tree.heading("time", text="Watchtime")
         self.tree.heading("minutes", text="Minutes")
         self.tree.column("rank", width=60, anchor="center", stretch=False)
         self.tree.column("user", width=320)
+        self.tree.column("open", width=44, anchor="center", stretch=False)
         self.tree.column("time", width=140, anchor="center")
         self.tree.column("minutes", width=100, anchor="center")
         sb = ttk.Scrollbar(wrap, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
+        self.tree.bind("<Button-1>", self._on_tree_click)
+        self.tree.bind("<Motion>", self._on_tree_hover)
         self.tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
 
@@ -285,8 +300,8 @@ class App(tk.Tk):
 
     def start_scrape(self):
         token = self.token_var.get().strip()
-        if not token:
-            messagebox.showwarning("Missing token", "Please paste your JWT token first.")
+        if not token and not self.channel_var.get().strip():
+            messagebox.showwarning("Missing info", "Enter a channel name or ID (token optional for public channels), or your JWT token for your own channel.")
             return
         self.scrape_btn.state(["disabled"])
         self.progress.configure(mode="indeterminate")
@@ -371,9 +386,25 @@ class App(tk.Tk):
         self.tree.delete(*self.tree.get_children())
         items = self.rows()
         for i, (name, mins) in enumerate(items, 1):
-            self.tree.insert("", "end", values=(i, name, fmt(mins), int(round(mins))))
+            self.tree.insert("", "end", values=(i, name, "↗", fmt(mins), int(round(mins))))
         label = "qualified users" if self.mode == "gained" else "users"
         self.count_var.set("%d %s" % (len(items), label))
+
+    def _on_tree_click(self, event):
+        if self.tree.identify_region(event.x, event.y) != "cell":
+            return
+        if self.tree.identify_column(event.x) != "#3":  # the "open" column
+            return
+        row = self.tree.identify_row(event.y)
+        if row:
+            name = self.tree.set(row, "user")
+            webbrowser.open("https://www.twitch.tv/" + name)
+
+    def _on_tree_hover(self, event):
+        over_link = (self.tree.identify_region(event.x, event.y) == "cell"
+                     and self.tree.identify_column(event.x) == "#3"
+                     and self.tree.identify_row(event.y))
+        self.tree.configure(cursor="hand2" if over_link else "")
 
     def save_snapshot(self):
         if not self.current:
@@ -384,10 +415,11 @@ class App(tk.Tk):
                                             filetypes=[("Snapshot", "*.json")])
         if not path:
             return
+        ordered = dict(sorted(self.current.items(), key=lambda x: (-x[1], x[0])))
         with open(path, "w", encoding="utf-8") as f:
             json.dump({"created": datetime.now().isoformat(timespec="seconds"),
                        "channel_id": self.channel_id,
-                       "users": self.current}, f)
+                       "users": ordered}, f, indent=2, ensure_ascii=False)
         self.status_var.set("Snapshot saved.")
 
     def _read_snapshot(self):
