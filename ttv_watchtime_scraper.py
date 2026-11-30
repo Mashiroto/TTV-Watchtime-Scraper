@@ -1,38 +1,49 @@
 """
-Watchtime Snapshot - StreamElements watchtime scraper for giveaways.
-No extra packages needed (only Python's standard library).
+Watchtime Snapshot v2 - StreamElements watchtime scraper + giveaway picker.
+Only Python's standard library is needed (no pip installs). Windows recommended
+(the rounded custom window uses a Windows-only transparency feature).
 
-1. Paste your JWT token, click "Scrape watchtime".
-2. Save the result as a snapshot file at the start of the giveaway.
-3. At the end: scrape again, load the start snapshot as baseline,
-   set the minimum hours and click "Calculate giveaway list".
+Watchtime tab : scrape the watchtime leaderboard, search/sort it, save/load snapshots.
+Giveaway tab  : load start + end snapshot, set the conditions, spin the lucky wheel.
 
-   
+
 Changelog:
+- 1.1.0: GUI overwork, integrated giveaway with custom conditions and random picker.
 - 1.0.1: Smaller input boxes, scraping by chanel name, snapshot layout, user profile pop out.
 - 1.0.0: Initial version (Watchtime Leaderboard, snapshot up/download, calculator conditions).
 """
 
+import ctypes
 import json
+import math
 import queue
+import random
+import sys
 import threading
 import time
 import tkinter as tk
 import urllib.error
 import urllib.request
-import webbrowser
 from datetime import datetime
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, ttk
 
 API = "https://api.streamelements.com/kappa/v2"
 
-BG = "#16161a"
-PANEL = "#1f1f26"
-FIELD = "#2a2a33"
-FG = "#e8e8ee"
-MUTED = "#8b8b99"
-ACCENT = "#9146ff"
-ACCENT_HOVER = "#a970ff"
+# ------------------------------------------------------------- palette ----
+KEY = "#010203"        # transparent key colour (corners of the window)
+BASE = "#150a33"       # window background (dark purple)
+PANEL = "#1f1048"      # cards / panels
+FIELD = "#2b1766"      # inputs, inactive buttons
+FIELD_HI = "#3a2085"   # hover / secondary buttons
+LINE = "#4a2c9c"       # thin borders
+FG = "#f3ebff"
+MUTED = "#a999d6"
+PINK = "#e0489f"
+PINK_HI = "#f26cb8"
+WARN = "#ffc15e"
+GOOD = "#7ee787"
+BAD = "#ff6b81"
+WHEEL_COLORS = ["#e0489f", "#6d28d9", "#c026d3", "#4c1d95", "#db2777", "#7c3aed", "#9d174d", "#a855f7"]
 
 SORT_OPTIONS = [
     "Most watchtime first",
@@ -43,10 +54,17 @@ SORT_OPTIONS = [
     "Longest name first",
 ]
 
+WHEEL_MAX = 24                       # max names drawn on the wheel
+WCX, WCY, WR = 155, 168, 136         # wheel centre + radius
+
+
+def F(size=10, bold=False):
+    return ("Segoe UI", size, "bold" if bold else "normal")
+
 
 # ---------------------------------------------------------------- API ----
 def api_get(path, token):
-    headers = {"Accept": "application/json", "User-Agent": "WatchtimeSnapshot/1.0"}
+    headers = {"Accept": "application/json", "User-Agent": "WatchtimeSnapshot/2.0"}
     if token:
         headers["Authorization"] = "Bearer " + token
     req = urllib.request.Request(API + path, headers=headers)
@@ -59,7 +77,9 @@ def api_get(path, token):
                 time.sleep(2 * (attempt + 1))
                 continue
             if e.code in (401, 403):
-                raise RuntimeError("Access denied (HTTP %d). Without a token this only works if the channel's leaderboard is public - otherwise add a JWT token." % e.code)
+                raise RuntimeError(
+                    "Access denied (HTTP %d). Without a token this only works if the channel's "
+                    "leaderboard is public - otherwise add a JWT token." % e.code)
             raise RuntimeError("HTTP %d: %s" % (e.code, e.reason))
         except urllib.error.URLError as e:
             raise RuntimeError("Network error: %s" % e.reason)
@@ -80,15 +100,17 @@ def read_entry(entry):
     return None
 
 
-def scrape_worker(token, channel_id, q):
+def scrape_worker(token, channel, q):
     try:
-        channel_id = channel_id.strip()
-        is_id = len(channel_id) == 24 and all(c in "0123456789abcdefABCDEF" for c in channel_id)
-        if not is_id:
+        channel = channel.strip()
+        is_id = len(channel) == 24 and all(c in "0123456789abcdefABCDEF" for c in channel)
+        if is_id:
+            channel_id = channel
+        else:
             q.put(("status", "Looking up channel ID..."))
-            if channel_id:  # a channel name was typed
-                info = api_get("/channels/" + channel_id.lower(), token)
-            else:  # empty -> your own channel (needs token)
+            if channel:
+                info = api_get("/channels/" + channel.lower(), token)
+            else:
                 info = api_get("/channels/me", token)
             channel_id = info["_id"]
 
@@ -96,9 +118,7 @@ def scrape_worker(token, channel_id, q):
         offset, limit, total = 0, 100, None
         while True:
             data = api_get(
-                "/points/%s/watchtime?limit=%d&offset=%d" % (channel_id, limit, offset),
-                token,
-            )
+                "/points/%s/watchtime?limit=%d&offset=%d" % (channel_id, limit, offset), token)
             if isinstance(data, dict):
                 batch = data.get("users", [])
                 if total is None:
@@ -114,11 +134,10 @@ def scrape_worker(token, channel_id, q):
                 parsed = read_entry(entry)
                 if parsed is None:
                     if not entry.get("username") and not entry.get("name"):
-                        skipped += 1  # empty/deleted account name -> skip it
+                        skipped += 1  # empty/deleted account name -> skip
                         continue
                     raise RuntimeError(
-                        "Unexpected response format. First entry was:\n%s" % json.dumps(entry)[:300]
-                    )
+                        "Unexpected response format. First entry was:\n%s" % json.dumps(entry)[:300])
                 users[parsed[0]] = parsed[1]
             if len(users) == before and not skipped:  # nothing new -> stop (safety)
                 break
@@ -134,10 +153,162 @@ def scrape_worker(token, channel_id, q):
         q.put(("error", str(e)))
 
 
-# ------------------------------------------------------------ helpers ----
 def fmt(minutes):
     m = int(round(minutes))
     return "%dh %02dm" % (m // 60, m % 60)
+
+
+# ------------------------------------------------------ custom widgets ----
+def rrect(c, x1, y1, x2, y2, r, **kw):
+    """Rounded rectangle on a canvas."""
+    r = max(0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
+    pts = [x1 + r, y1, x1 + r, y1, x2 - r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y1 + r,
+           x2, y2 - r, x2, y2 - r, x2, y2, x2 - r, y2, x2 - r, y2, x1 + r, y2, x1 + r, y2,
+           x1, y2, x1, y2 - r, x1, y2 - r, x1, y1 + r, x1, y1 + r, x1, y1]
+    return c.create_polygon(pts, smooth=True, **kw)
+
+
+class PillButton(tk.Canvas):
+    def __init__(self, parent, text, command, width=150, height=36, bg=PINK, hover=PINK_HI,
+                 fg="white", parent_bg=BASE, font=None):
+        super().__init__(parent, width=width, height=height, bg=parent_bg,
+                         highlightthickness=0, bd=0, cursor="hand2")
+        self.label, self.command = text, command
+        self.base, self.hover_col, self.fg = bg, hover, fg
+        self.btn_font = font or F(10, True)
+        self.enabled, self._hover = True, False
+        self.bind("<Configure>", lambda e: self._draw())
+        self.bind("<Enter>", lambda e: self._set_hover(True))
+        self.bind("<Leave>", lambda e: self._set_hover(False))
+        self.bind("<ButtonRelease-1>", self._click)
+
+    def _set_hover(self, v):
+        self._hover = v
+        self._draw()
+
+    def _click(self, e):
+        inside = 0 <= e.x <= self.winfo_width() and 0 <= e.y <= self.winfo_height()
+        if self.enabled and inside and self.command:
+            self.command()
+
+    def _draw(self):
+        self.delete("all")
+        w, h = self.winfo_width(), self.winfo_height()
+        if self.enabled:
+            col, fg = (self.hover_col if self._hover else self.base), self.fg
+        else:
+            col, fg = FIELD, MUTED
+        rrect(self, 1, 1, w - 1, h - 1, h / 2, fill=col, outline="")
+        self.create_text(w / 2, h / 2, text=self.label, fill=fg, font=self.btn_font)
+
+    def set_text(self, text):
+        self.label = text
+        self._draw()
+
+    def set_enabled(self, value):
+        self.enabled = value
+        self.configure(cursor="hand2" if value else "arrow")
+        self._draw()
+
+
+class PillEntry(tk.Canvas):
+    """Rounded text input. reveal=True adds a show/hide toggle (for secrets)."""
+
+    def __init__(self, parent, textvariable=None, width=300, height=38, parent_bg=BASE,
+                 fill=FIELD, reveal=False):
+        super().__init__(parent, width=width, height=height, bg=parent_bg,
+                         highlightthickness=0, bd=0)
+        self.fill, self.reveal, self.hidden = fill, reveal, reveal
+        self.outline = LINE
+        self.entry = tk.Entry(self, textvariable=textvariable, bg=fill, fg=FG,
+                              insertbackground=FG, relief="flat", bd=0, highlightthickness=0,
+                              font=F(10), show="*" if reveal else "")
+        self._win = self.create_window(0, 0, window=self.entry, anchor="w")
+        self.entry.bind("<FocusIn>", lambda e: self._set_outline(PINK))
+        self.entry.bind("<FocusOut>", lambda e: self._set_outline(LINE))
+        self.bind("<Configure>", self._draw)
+
+    def _set_outline(self, col):
+        self.outline = col
+        self._draw()
+
+    def _toggle(self, _e=None):
+        self.hidden = not self.hidden
+        self.entry.configure(show="*" if self.hidden else "")
+        self._draw()
+
+    def _draw(self, _e=None):
+        w, h = self.winfo_width(), self.winfo_height()
+        self.delete("pill")
+        self.delete("reveal")
+        rrect(self, 1, 1, w - 1, h - 1, h / 2, fill=self.fill, outline=self.outline,
+              width=2, tags="pill")
+        self.tag_lower("pill")
+        right = h / 2
+        if self.reveal:
+            self.create_text(w - h / 2, h / 2, text="show" if self.hidden else "hide",
+                             fill=MUTED, font=F(9), anchor="e", tags="reveal")
+            self.tag_bind("reveal", "<Button-1>", self._toggle)
+            self.tag_bind("reveal", "<Enter>", lambda e: self.configure(cursor="hand2"))
+            self.tag_bind("reveal", "<Leave>", lambda e: self.configure(cursor=""))
+            right = h / 2 + 40
+        self.coords(self._win, h / 2, h / 2)
+        self.itemconfigure(self._win, width=max(10, w - h / 2 - right), height=max(10, h - 14))
+
+
+class Segmented(tk.Canvas):
+    """Segmented button (pill with a highlighted selected option)."""
+
+    def __init__(self, parent, options, command=None, width=320, height=42, parent_bg=BASE):
+        super().__init__(parent, width=width, height=height, bg=parent_bg,
+                         highlightthickness=0, bd=0, cursor="hand2")
+        self.options, self.command, self.index = options, command, 0
+        self.bind("<Configure>", lambda e: self._draw())
+        self.bind("<Button-1>", self._click)
+
+    def _click(self, e):
+        n = len(self.options)
+        i = min(n - 1, max(0, int(e.x / (self.winfo_width() / n))))
+        if i != self.index:
+            self.select(i)
+            if self.command:
+                self.command(i)
+
+    def select(self, i):
+        self.index = i
+        self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        w, h = self.winfo_width(), self.winfo_height()
+        n = len(self.options)
+        rrect(self, 1, 1, w - 1, h - 1, h / 2, fill=FIELD, outline=LINE, width=2)
+        seg = (w - 8) / n
+        x1 = 4 + self.index * seg
+        rrect(self, x1, 4, x1 + seg, h - 4, (h - 8) / 2, fill=PINK, outline="")
+        for i, opt in enumerate(self.options):
+            self.create_text(4 + seg * i + seg / 2, h / 2, text=opt, font=F(10, True),
+                             fill="white" if i == self.index else MUTED)
+
+
+class RoundPanel(tk.Canvas):
+    """Rounded card. Put children into panel.inner."""
+
+    def __init__(self, parent, fill=PANEL, radius=22, pad=16, parent_bg=BASE):
+        super().__init__(parent, bg=parent_bg, highlightthickness=0, bd=0)
+        self.fill, self.radius, self.pad = fill, radius, pad
+        self.inner = tk.Frame(self, bg=fill)
+        self._win = self.create_window(pad, pad, window=self.inner, anchor="nw")
+        self.bind("<Configure>", self._draw)
+
+    def _draw(self, e):
+        w, h = e.width, e.height
+        self.delete("bg")
+        rrect(self, 1, 1, w - 1, h - 1, self.radius, fill=self.fill, outline=LINE,
+              width=2, tags="bg")
+        self.tag_lower("bg")
+        self.itemconfigure(self._win, width=max(10, w - 2 * self.pad),
+                           height=max(10, h - 2 * self.pad))
 
 
 # ---------------------------------------------------------------- App ----
@@ -145,173 +316,318 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Watchtime Snapshot")
-        self.geometry("900x800")
-        self.minsize(920, 700)
-        self.configure(bg=BG)
+        self.overrideredirect(True)
+        self.configure(bg=KEY)
+        try:
+            self.attributes("-transparentcolor", KEY)
+        except tk.TclError:
+            pass
+        self.geometry("1060x790+100+30")
+        self.minsize(980, 730)
 
-        self.current = {}      # username -> minutes (latest scrape / loaded)
-        self.baseline = {}     # username -> minutes (start snapshot)
-        self.mode = "all"      # "all" or "gained"
-        self.channel_id = ""
+        # data
+        self.current = {}            # latest scrape / loaded snapshot
         self.q = queue.Queue()
+        self.start_data, self.end_data = {}, {}
+        self.entrants, self.pool, self.winners = [], [], []
+        self.spinning = False
+        self.rot = 0.0
+        self.rng = random.SystemRandom()
+        self._maxed = False
+        self._minimized = False
+        self.wheel_slices, self.wheel_arcs, self.wheel_texts = [], [], []
+        self.wheel_starts, self.wheel_spans = [], []
 
         self._style()
-        self._build()
+        self._build_shell()
+        self._build_watch_page()
+        self._build_giveaway_page()
+        self._show_page(0)
+
+        self.bind("<Map>", self._on_map)
+        self.after(150, self._fix_taskbar)
         self.after(100, self._poll)
 
-    # ---- styling
+    # ------------------------------------------------------------ style
     def _style(self):
         s = ttk.Style(self)
         s.theme_use("clam")
-        s.configure(".", background=BG, foreground=FG, fieldbackground=FIELD, font=("Segoe UI", 10))
-        s.configure("TFrame", background=BG)
-        s.configure("Panel.TFrame", background=PANEL)
-        s.configure("TLabel", background=BG, foreground=FG)
-        s.configure("Muted.TLabel", background=BG, foreground=MUTED)
-        s.configure("Panel.TLabel", background=PANEL, foreground=FG)
-        s.configure("TEntry", fieldbackground=FIELD, foreground=FG, bordercolor=FIELD,
-                    lightcolor=FIELD, darkcolor=FIELD, insertcolor=FG, padding=6)
-        s.configure("TCombobox", fieldbackground=FIELD, background=FIELD, foreground=FG,
-                    arrowcolor=FG, bordercolor=FIELD, padding=4)
-        s.map("TCombobox", fieldbackground=[("readonly", FIELD)], foreground=[("readonly", FG)])
-        s.configure("TCheckbutton", background=BG, foreground=MUTED)
-        s.map("TCheckbutton", background=[("active", BG)])
-        s.configure("Accent.TButton", background=ACCENT, foreground="white", borderwidth=0,
-                    padding=(14, 8), font=("Segoe UI", 10, "bold"))
-        s.map("Accent.TButton", background=[("active", ACCENT_HOVER), ("disabled", "#4a3a73")])
-        s.configure("Dark.TButton", background=FIELD, foreground=FG, borderwidth=0, padding=(12, 8))
-        s.map("Dark.TButton", background=[("active", "#3a3a46")])
         s.configure("Treeview", background=PANEL, fieldbackground=PANEL, foreground=FG,
-                    borderwidth=0, rowheight=26)
-        s.map("Treeview", background=[("selected", ACCENT)], foreground=[("selected", "white")])
-        s.configure("Treeview.Heading", background=FIELD, foreground=FG, borderwidth=0,
-                    font=("Segoe UI", 10, "bold"), padding=6)
-        s.map("Treeview.Heading", background=[("active", FIELD)])
-        s.configure("Horizontal.TProgressbar", troughcolor=FIELD, background=ACCENT,
-                    bordercolor=FIELD, lightcolor=ACCENT, darkcolor=ACCENT)
-        s.configure("Vertical.TScrollbar", background=FIELD, troughcolor=PANEL,
-                    bordercolor=PANEL, arrowcolor=FG)
+                    borderwidth=0, rowheight=28, font=F(10))
+        s.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+        s.map("Treeview", background=[("selected", PINK)], foreground=[("selected", "white")])
+        s.configure("Treeview.Heading", background=FIELD, foreground=FG, relief="flat",
+                    borderwidth=0, font=F(10, True), padding=8)
+        s.map("Treeview.Heading", background=[("active", FIELD_HI)])
+        s.configure("Vertical.TScrollbar", background=FIELD_HI, troughcolor=PANEL,
+                    bordercolor=PANEL, lightcolor=FIELD_HI, darkcolor=FIELD_HI,
+                    arrowcolor=FG, relief="flat")
+        s.map("Vertical.TScrollbar", background=[("active", PINK)])
+        s.configure("Horizontal.TProgressbar", troughcolor=FIELD, background=PINK,
+                    bordercolor=FIELD, lightcolor=PINK, darkcolor=PINK, thickness=10)
+        s.configure("TCombobox", fieldbackground=FIELD, background=FIELD_HI, foreground=FG,
+                    arrowcolor=FG, bordercolor=LINE, lightcolor=FIELD, darkcolor=FIELD,
+                    padding=5)
+        s.map("TCombobox", fieldbackground=[("readonly", FIELD)],
+              foreground=[("readonly", FG)], background=[("active", FIELD_HI)])
+        self.option_add("*TCombobox*Listbox.background", FIELD)
+        self.option_add("*TCombobox*Listbox.foreground", FG)
+        self.option_add("*TCombobox*Listbox.selectBackground", PINK)
+        self.option_add("*TCombobox*Listbox.selectForeground", "white")
 
-    # ---- layout
-    def _build(self):
-        pad = {"padx": 16}
+    # ----------------------------------------------------- window shell
+    def _build_shell(self):
+        self.bg = tk.Canvas(self, bg=KEY, highlightthickness=0, bd=0)
+        self.bg.place(x=0, y=0, relwidth=1, relheight=1)
+        self.bg.bind("<Configure>", self._draw_window)
+        self.body = tk.Frame(self, bg=BASE)
+        self.body.place(x=9, y=9, relwidth=1, relheight=1, width=-18, height=-18)
 
-        ttk.Label(self, text="Watchtime Snapshot", font=("Segoe UI", 18, "bold")).pack(
-            anchor="w", pady=(14, 0), **pad)
-        ttk.Label(self, text="StreamElements watchtime for giveaways", style="Muted.TLabel").pack(
-            anchor="w", pady=(0, 10), **pad)
+        bar = tk.Frame(self.body, bg=BASE, height=40)
+        bar.pack(fill="x")
+        bar.pack_propagate(False)
+        title = tk.Label(bar, text="\u25c6  Watchtime Snapshot", bg=BASE, fg=MUTED, font=F(9, True))
+        title.pack(side="left", padx=(18, 0))
+        ctrl = tk.Frame(bar, bg=BASE)
+        ctrl.pack(side="right", padx=(0, 12))
+        for text, cmd, hover in (("\u2014", self.minimize, FIELD_HI),
+                                 ("\u2610", self.toggle_max, FIELD_HI),
+                                 ("\u2715", self.destroy, "#e11d48")):
+            lb = tk.Label(ctrl, text=text, bg=BASE, fg=FG, font=F(11), width=4, cursor="hand2")
+            lb.pack(side="left")
+            lb.bind("<Enter>", lambda e, l=lb, h=hover: l.configure(bg=h))
+            lb.bind("<Leave>", lambda e, l=lb: l.configure(bg=BASE))
+            lb.bind("<Button-1>", lambda e, c=cmd: c())
+        for w in (bar, title):
+            w.bind("<ButtonPress-1>", self._start_move)
+            w.bind("<B1-Motion>", self._on_move)
+            w.bind("<Double-Button-1>", lambda e: self.toggle_max())
 
-        # connection box
-        box = ttk.Frame(self, style="Panel.TFrame", padding=12)
-        box.pack(fill="x", **pad)
-        box.columnconfigure(1, weight=1)
+        tabs = tk.Frame(self.body, bg=BASE)
+        tabs.pack(fill="x", pady=(2, 12))
+        self.tabs = Segmented(tabs, ["Watchtime", "Giveaway"], self._show_page,
+                              width=340, height=44, parent_bg=BASE)
+        self.tabs.pack()
 
-        ttk.Label(box, text="JWT token", style="Panel.TLabel").grid(row=0, column=0, sticky="w", pady=4)
-        self.token_var = tk.StringVar()
-        self.token_entry = ttk.Entry(box, textvariable=self.token_var, show="*")
-        self.token_entry.grid(row=0, column=1, sticky="ew", padx=10, pady=6)
-        self.show_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(box, text="Show", variable=self.show_var, command=self._toggle_token).grid(
-            row=0, column=2)
+        self.pages = tk.Frame(self.body, bg=BASE)
+        self.pages.pack(fill="both", expand=True)
+        self.page_watch = tk.Frame(self.pages, bg=BASE)
+        self.page_give = tk.Frame(self.pages, bg=BASE)
 
-        ttk.Label(box, text="Channel ID", style="Panel.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+        grip = tk.Label(self.body, text="\u25e2", bg=BASE, fg=LINE, font=F(10),
+                        cursor="size_nw_se")
+        grip.place(relx=1.0, rely=1.0, anchor="se", x=-6, y=-4)
+        grip.bind("<ButtonPress-1>", self._start_resize)
+        grip.bind("<B1-Motion>", self._on_resize)
+
+    def _draw_window(self, e):
+        self.bg.delete("all")
+        rrect(self.bg, 1, 1, e.width - 1, e.height - 1, 0 if self._maxed else 26,
+              fill=BASE, outline=LINE, width=2)
+
+    def _show_page(self, i):
+        self.page_watch.pack_forget()
+        self.page_give.pack_forget()
+        (self.page_watch if i == 0 else self.page_give).pack(fill="both", expand=True)
+
+    # window behaviour (move / resize / minimize / maximize)
+    def _start_move(self, e):
+        self._dx, self._dy = e.x_root - self.winfo_x(), e.y_root - self.winfo_y()
+
+    def _on_move(self, e):
+        if not self._maxed:
+            self.geometry("+%d+%d" % (e.x_root - self._dx, e.y_root - self._dy))
+
+    def _start_resize(self, e):
+        self._rs = (self.winfo_width(), self.winfo_height(), e.x_root, e.y_root)
+
+    def _on_resize(self, e):
+        if self._maxed:
+            return
+        w0, h0, x0, y0 = self._rs
+        w = max(980, w0 + e.x_root - x0)
+        h = max(730, h0 + e.y_root - y0)
+        self.geometry("%dx%d" % (w, h))
+
+    def minimize(self):
+        self._minimized = True
+        self.overrideredirect(False)
+        self.iconify()
+
+    def _on_map(self, e):
+        if e.widget is self and self._minimized:
+            self._minimized = False
+            self.overrideredirect(True)
+            self.after(20, self._fix_taskbar)
+
+    def _fix_taskbar(self):
+        """Show the borderless window in the Windows taskbar."""
+        if sys.platform != "win32":
+            return
+        try:
+            hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+            style = ctypes.windll.user32.GetWindowLongW(hwnd, -20)
+            style = (style & ~0x00000080) | 0x00040000
+            ctypes.windll.user32.SetWindowLongW(hwnd, -20, style)
+            self.withdraw()
+            self.after(10, self.deiconify)
+        except Exception:  # noqa
+            pass
+
+    def toggle_max(self):
+        if self._maxed:
+            self.geometry(self._normal_geom)
+            self._maxed = False
+        else:
+            self._normal_geom = self.geometry()
+            x, y, w, h = 0, 0, self.winfo_screenwidth(), self.winfo_screenheight()
+            if sys.platform == "win32":
+                try:
+                    from ctypes import wintypes
+                    rect = wintypes.RECT()
+                    ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)
+                    x, y, w, h = rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+                except Exception:  # noqa
+                    pass
+            self.geometry("%dx%d+%d+%d" % (w, h, x, y))
+            self._maxed = True
+
+    # ------------------------------------------------------ small popup
+    def popup(self, title, text, error=False):
+        d = tk.Toplevel(self)
+        d.overrideredirect(True)
+        d.configure(bg=BAD if error else PINK)
+        inner = tk.Frame(d, bg=BASE)
+        inner.pack(padx=2, pady=2)
+        tk.Label(inner, text=title, bg=BASE, fg=BAD if error else FG,
+                 font=F(12, True)).pack(padx=30, pady=(18, 4))
+        tk.Label(inner, text=text, bg=BASE, fg=MUTED, font=F(10), wraplength=380,
+                 justify="left").pack(padx=30)
+        PillButton(inner, "OK", d.destroy, width=110, height=34, parent_bg=BASE).pack(pady=(14, 18))
+        d.update_idletasks()
+        x = self.winfo_x() + (self.winfo_width() - d.winfo_width()) // 2
+        y = self.winfo_y() + (self.winfo_height() - d.winfo_height()) // 2
+        d.geometry("+%d+%d" % (x, y))
+        d.transient(self)
+        d.lift()
+        try:
+            d.grab_set()
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------- WATCHTIME PAGE
+    def _build_watch_page(self):
+        p = self.page_watch
+        top = tk.Frame(p, bg=BASE)
+        top.pack(fill="x", padx=28)
+        top.columnconfigure(1, weight=1)
+
+        # row 0: channel name + status square
+        tk.Label(top, text="Channel name", bg=BASE, fg=FG, font=F(10, True), width=14,
+                 anchor="w").grid(row=0, column=0, sticky="w", pady=6)
         self.channel_var = tk.StringVar()
-        ttk.Entry(box, textvariable=self.channel_var).grid(row=1, column=1, sticky="ew", padx=10, pady=6)
-        ttk.Label(box, text="optional - auto-detected", style="Muted.TLabel",
-                  background=PANEL).grid(row=1, column=2)
+        PillEntry(top, textvariable=self.channel_var).grid(row=0, column=1, sticky="ew",
+                                                           padx=(0, 16), pady=6)
+        f = tk.Frame(top, bg=BASE, width=330, height=30)
+        f.grid(row=0, column=2, sticky="w")
+        f.grid_propagate(False)
+        self.chan_sq = tk.Canvas(f, width=18, height=18, bg=BASE, highlightthickness=0)
+        self.chan_sq.pack(side="left", pady=6)
+        self.chan_sq_item = rrect(self.chan_sq, 1, 1, 17, 17, 5, fill=MUTED, outline="")
+        self.chan_status = tk.StringVar(value="Not checked yet")
+        tk.Label(f, textvariable=self.chan_status, bg=BASE, fg=MUTED, font=F(9),
+                 anchor="w").pack(side="left", padx=8)
 
-        self.scrape_btn = ttk.Button(box, text="Scrape watchtime", style="Accent.TButton",
-                                     command=self.start_scrape)
-        self.scrape_btn.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        # row 1: JWT token + warning triangle
+        tk.Label(top, text="JWT token", bg=BASE, fg=FG, font=F(10, True), width=14,
+                 anchor="w").grid(row=1, column=0, sticky="w", pady=6)
+        self.token_var = tk.StringVar()
+        PillEntry(top, textvariable=self.token_var, reveal=True).grid(
+            row=1, column=1, sticky="ew", padx=(0, 16), pady=6)
+        f2 = tk.Frame(top, bg=BASE, width=330, height=40)
+        f2.grid(row=1, column=2, sticky="w")
+        f2.grid_propagate(False)
+        tri = tk.Canvas(f2, width=24, height=22, bg=BASE, highlightthickness=0)
+        tri.pack(side="left")
+        tri.create_polygon(12, 2, 22, 20, 2, 20, fill=WARN, outline=WARN, width=2,
+                           joinstyle="round")
+        tri.create_text(12, 14, text="!", fill=BASE, font=F(9, True))
+        tk.Label(f2, text="Only needed if the watchtime leaderboard is not public",
+                 bg=BASE, fg=WARN, font=F(9), wraplength=280, justify="left",
+                 anchor="w").pack(side="left", padx=8)
 
-        # progress
-        self.progress = ttk.Progressbar(self, mode="determinate")
-        self.progress.pack(fill="x", pady=(10, 0), **pad)
-        self.status_var = tk.StringVar(value="Ready.")
-        ttk.Label(self, textvariable=self.status_var, style="Muted.TLabel").pack(anchor="w", **pad)
-
-        # toolbar
-        bar = ttk.Frame(self)
-        bar.pack(fill="x", pady=(10, 6), **pad)
-        ttk.Label(bar, text="Search").pack(side="left")
+        # main panel
+        panel = RoundPanel(p)
+        panel.pack(fill="both", expand=True, padx=28, pady=(12, 12))
+        inner = panel.inner
+        bar = tk.Frame(inner, bg=PANEL)
+        bar.pack(fill="x", pady=(0, 10))
+        tk.Label(bar, text="Search", bg=PANEL, fg=MUTED, font=F(10)).pack(side="left")
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *_: self.refresh())
-        ttk.Entry(bar, textvariable=self.search_var, width=22).pack(side="left", padx=(6, 16))
-        ttk.Label(bar, text="Sort").pack(side="left")
+        PillEntry(bar, textvariable=self.search_var, width=210, height=34,
+                  parent_bg=PANEL, fill=FIELD).pack(side="left", padx=(8, 20))
+        tk.Label(bar, text="Sort", bg=PANEL, fg=MUTED, font=F(10)).pack(side="left")
         self.sort_var = tk.StringVar(value=SORT_OPTIONS[0])
         cb = ttk.Combobox(bar, textvariable=self.sort_var, values=SORT_OPTIONS,
                           state="readonly", width=22)
-        cb.pack(side="left", padx=6)
+        cb.pack(side="left", padx=8)
         cb.bind("<<ComboboxSelected>>", lambda _e: self.refresh())
         self.count_var = tk.StringVar(value="0 users")
-        ttk.Label(bar, textvariable=self.count_var, style="Muted.TLabel").pack(side="right")
+        tk.Label(bar, textvariable=self.count_var, bg=PANEL, fg=MUTED,
+                 font=F(10)).pack(side="right")
 
-        # table
-        wrap = ttk.Frame(self)
-        wrap.pack(fill="both", expand=True, **pad)
-        cols = ("rank", "user", "open", "time", "minutes")
-        self.tree = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="browse", height=6)
-        self.tree.heading("rank", text="#")
-        self.tree.heading("user", text="Username")
-        self.tree.heading("open", text="")
-        self.tree.heading("time", text="Watchtime")
-        self.tree.heading("minutes", text="Minutes")
-        self.tree.column("rank", width=60, anchor="center", stretch=False)
-        self.tree.column("user", width=320)
-        self.tree.column("open", width=44, anchor="center", stretch=False)
-        self.tree.column("time", width=140, anchor="center")
-        self.tree.column("minutes", width=100, anchor="center")
+        wrap = tk.Frame(inner, bg=PANEL)
+        wrap.pack(fill="both", expand=True)
+        cols = ("rank", "user", "time", "minutes")
+        self.tree = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="browse")
+        for c, t, w, a in (("rank", "#", 70, "center"), ("user", "Username", 340, "w"),
+                           ("time", "Watchtime", 150, "center"),
+                           ("minutes", "Minutes", 110, "center")):
+            self.tree.heading(c, text=t)
+            self.tree.column(c, width=w, anchor=a, stretch=(c == "user"))
         sb = ttk.Scrollbar(wrap, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
-        self.tree.bind("<Button-1>", self._on_tree_click)
-        self.tree.bind("<Motion>", self._on_tree_hover)
         self.tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
 
-        # snapshot buttons
-        snap = ttk.Frame(self)
-        snap.pack(fill="x", pady=(10, 4), **pad)
-        ttk.Button(snap, text="Save snapshot", style="Dark.TButton",
-                   command=self.save_snapshot).pack(side="left")
-        ttk.Button(snap, text="Load snapshot", style="Dark.TButton",
-                   command=self.load_snapshot).pack(side="left", padx=8)
+        # bottom row: scrape + progress | load + save
+        bottom = tk.Frame(p, bg=BASE)
+        bottom.pack(fill="x", padx=(28, 40), pady=(0, 24))
+        self.scrape_btn = PillButton(bottom, "Scrape watchtime", self.start_scrape,
+                                     width=180, height=40)
+        self.scrape_btn.pack(side="left")
+        PillButton(bottom, "Save snapshot", self.save_snapshot, width=150, height=40,
+                   bg=FIELD_HI, hover=LINE).pack(side="right")
+        PillButton(bottom, "Load snapshot", self.load_snapshot, width=150, height=40,
+                   bg=FIELD_HI, hover=LINE).pack(side="right", padx=(0, 10))
+        mid = tk.Frame(bottom, bg=BASE)
+        mid.pack(side="left", fill="x", expand=True, padx=18)
+        self.progress = ttk.Progressbar(mid, mode="determinate")
+        self.progress.pack(fill="x", pady=(4, 2))
+        self.status_var = tk.StringVar(value="Ready.")
+        tk.Label(mid, textvariable=self.status_var, bg=BASE, fg=MUTED, font=F(9),
+                 anchor="w").pack(fill="x")
 
-        # giveaway box
-        gv = ttk.Frame(self, style="Panel.TFrame", padding=10)
-        gv.pack(fill="x", pady=(4, 14), **pad)
-        ttk.Button(gv, text="Load start snapshot (baseline)", style="Dark.TButton",
-                   command=self.load_baseline).pack(side="left")
-        self.base_var = tk.StringVar(value="no baseline")
-        ttk.Label(gv, textvariable=self.base_var, style="Panel.TLabel",
-                  foreground=MUTED).pack(side="left", padx=8)
-        ttk.Label(gv, text="Min hours", style="Panel.TLabel").pack(side="left", padx=(12, 4))
-        self.min_var = tk.StringVar(value="4")
-        ttk.Entry(gv, textvariable=self.min_var, width=5).pack(side="left")
-        ttk.Button(gv, text="Calculate giveaway list", style="Accent.TButton",
-                   command=self.calculate).pack(side="left", padx=10)
-        ttk.Button(gv, text="Copy names", style="Dark.TButton",
-                   command=self.copy_names).pack(side="left")
-        ttk.Button(gv, text="Show all", style="Dark.TButton",
-                   command=self.show_all).pack(side="left", padx=(8, 0))
-
-    # ---- actions
-    def _toggle_token(self):
-        self.token_entry.configure(show="" if self.show_var.get() else "*")
+    def set_chan(self, text, color):
+        self.chan_status.set(text)
+        self.chan_sq.itemconfigure(self.chan_sq_item, fill=color)
 
     def start_scrape(self):
         token = self.token_var.get().strip()
-        if not token and not self.channel_var.get().strip():
-            messagebox.showwarning("Missing info", "Enter a channel name or ID (token optional for public channels), or your JWT token for your own channel.")
+        channel = self.channel_var.get().strip()
+        if not token and not channel:
+            self.popup("Missing info",
+                       "Enter a channel name (token optional for public leaderboards), "
+                       "or just your JWT token to scrape your own channel.", error=True)
             return
-        self.scrape_btn.state(["disabled"])
+        self.scrape_btn.set_enabled(False)
         self.progress.configure(mode="indeterminate")
         self.progress.start(12)
         self.status_var.set("Connecting...")
-        threading.Thread(
-            target=scrape_worker,
-            args=(token, self.channel_var.get().strip(), self.q),
-            daemon=True,
-        ).start()
+        self.set_chan("Looking up channel...", PINK)
+        threading.Thread(target=scrape_worker, args=(token, channel, self.q),
+                         daemon=True).start()
 
     def _poll(self):
         try:
@@ -333,39 +649,24 @@ class App(tk.Tk):
                     self.progress.stop()
                     self.progress.configure(mode="determinate", maximum=100, value=100)
                     self.current = users
-                    self.channel_id = channel_id
-                    self.mode = "all"
                     self.status_var.set("Done - %d users scraped." % len(users))
-                    self.scrape_btn.state(["!disabled"])
+                    self.set_chan("Channel found (%d users)" % len(users), GOOD)
+                    self.scrape_btn.set_enabled(True)
                     self.refresh()
                 elif kind == "error":
                     self.progress.stop()
                     self.progress.configure(mode="determinate", value=0)
                     self.status_var.set("Error.")
-                    self.scrape_btn.state(["!disabled"])
-                    messagebox.showerror("Scrape failed", msg[1])
+                    self.set_chan("Failed - see message", BAD)
+                    self.scrape_btn.set_enabled(True)
+                    self.popup("Scrape failed", msg[1], error=True)
         except queue.Empty:
             pass
         self.after(100, self._poll)
 
     def rows(self):
-        """Returns list of (name, value) for the current view, filtered + sorted."""
-        if self.mode == "gained":
-            try:
-                min_min = float(self.min_var.get().replace(",", ".")) * 60
-            except ValueError:
-                min_min = 0
-            data = {}
-            for name, mins in self.current.items():
-                gained = mins - self.baseline.get(name, 0)
-                if gained >= min_min and gained > 0:
-                    data[name] = gained
-        else:
-            data = self.current
-
         q = self.search_var.get().strip().lower()
-        items = [(n, v) for n, v in data.items() if q in n]
-
+        items = [(n, v) for n, v in self.current.items() if q in n]
         s = self.sort_var.get()
         if s == SORT_OPTIONS[0]:
             items.sort(key=lambda x: (-x[1], x[0]))
@@ -377,38 +678,21 @@ class App(tk.Tk):
             items.sort(key=lambda x: x[0], reverse=True)
         elif s == SORT_OPTIONS[4]:
             items.sort(key=lambda x: (len(x[0]), x[0]))
-        elif s == SORT_OPTIONS[5]:
+        else:
             items.sort(key=lambda x: (-len(x[0]), x[0]))
         return items
 
     def refresh(self):
-        self.tree.heading("time", text="Gained" if self.mode == "gained" else "Watchtime")
         self.tree.delete(*self.tree.get_children())
         items = self.rows()
         for i, (name, mins) in enumerate(items, 1):
-            self.tree.insert("", "end", values=(i, name, "↗", fmt(mins), int(round(mins))))
-        label = "qualified users" if self.mode == "gained" else "users"
-        self.count_var.set("%d %s" % (len(items), label))
+            self.tree.insert("", "end", values=(i, name, fmt(mins), int(round(mins))))
+        self.count_var.set("%d users" % len(items))
 
-    def _on_tree_click(self, event):
-        if self.tree.identify_region(event.x, event.y) != "cell":
-            return
-        if self.tree.identify_column(event.x) != "#3":  # the "open" column
-            return
-        row = self.tree.identify_row(event.y)
-        if row:
-            name = self.tree.set(row, "user")
-            webbrowser.open("https://www.twitch.tv/" + name)
-
-    def _on_tree_hover(self, event):
-        over_link = (self.tree.identify_region(event.x, event.y) == "cell"
-                     and self.tree.identify_column(event.x) == "#3"
-                     and self.tree.identify_row(event.y))
-        self.tree.configure(cursor="hand2" if over_link else "")
-
+    # snapshots
     def save_snapshot(self):
         if not self.current:
-            messagebox.showinfo("Nothing to save", "Scrape or load data first.")
+            self.popup("Nothing to save", "Scrape or load data first.")
             return
         default = "watchtime_%s.json" % datetime.now().strftime("%Y-%m-%d_%H-%M")
         path = filedialog.asksaveasfilename(defaultextension=".json", initialfile=default,
@@ -418,7 +702,7 @@ class App(tk.Tk):
         ordered = dict(sorted(self.current.items(), key=lambda x: (-x[1], x[0])))
         with open(path, "w", encoding="utf-8") as f:
             json.dump({"created": datetime.now().isoformat(timespec="seconds"),
-                       "channel_id": self.channel_id,
+                       "channel": self.channel_var.get().strip(),
                        "users": ordered}, f, indent=2, ensure_ascii=False)
         self.status_var.set("Snapshot saved.")
 
@@ -432,44 +716,402 @@ class App(tk.Tk):
             users = {str(k).lower(): float(v) for k, v in data["users"].items()}
             return users, data.get("created", "unknown date")
         except Exception as e:  # noqa
-            messagebox.showerror("Invalid file", "Could not read snapshot:\n%s" % e)
+            self.popup("Invalid file", "Could not read snapshot:\n%s" % e, error=True)
             return None
 
     def load_snapshot(self):
         res = self._read_snapshot()
         if res:
             self.current, created = res
-            self.mode = "all"
             self.status_var.set("Loaded snapshot from %s (%d users)." % (created, len(self.current)))
             self.refresh()
 
-    def load_baseline(self):
+    # -------------------------------------------------- GIVEAWAY PAGE
+    def _build_giveaway_page(self):
+        p = self.page_give
+        p.columnconfigure(0, weight=0, minsize=410)
+        p.columnconfigure(1, weight=1)
+        p.rowconfigure(0, weight=1)
+
+        # ---- left: snapshots + conditions
+        left = RoundPanel(p)
+        left.grid(row=0, column=0, sticky="nsew", padx=(28, 8), pady=(0, 24))
+        L = left.inner
+
+        def section(text):
+            tk.Label(L, text=text, bg=PANEL, fg=PINK, font=F(9, True)).pack(anchor="w",
+                                                                           pady=(10, 4))
+
+        section("1 \u00b7 SNAPSHOTS")
+        r1 = tk.Frame(L, bg=PANEL)
+        r1.pack(fill="x")
+        PillButton(r1, "Load start snapshot", self.load_start, width=190, height=34,
+                   bg=FIELD_HI, hover=LINE, parent_bg=PANEL).pack(side="left")
+        self.start_lbl = tk.Label(L, text="Start: not loaded", bg=PANEL, fg=MUTED,
+                                  font=F(9), anchor="w")
+        self.start_lbl.pack(fill="x", pady=(2, 6))
+        r2 = tk.Frame(L, bg=PANEL)
+        r2.pack(fill="x")
+        PillButton(r2, "Load end snapshot", self.load_end, width=170, height=34,
+                   bg=FIELD_HI, hover=LINE, parent_bg=PANEL).pack(side="left")
+        PillButton(r2, "Use scraped data", self.use_current_as_end, width=150, height=34,
+                   bg=FIELD_HI, hover=LINE, parent_bg=PANEL).pack(side="left", padx=8)
+        self.end_lbl = tk.Label(L, text="End: not loaded", bg=PANEL, fg=MUTED, font=F(9),
+                                anchor="w")
+        self.end_lbl.pack(fill="x", pady=(2, 0))
+
+        section("2 \u00b7 CONDITIONS")
+        r3 = tk.Frame(L, bg=PANEL)
+        r3.pack(fill="x")
+        tk.Label(r3, text="Hours needed", bg=PANEL, fg=FG, font=F(10)).pack(side="left")
+        self.hours_var = tk.StringVar(value="4")
+        PillEntry(r3, textvariable=self.hours_var, width=80, height=34, parent_bg=PANEL,
+                  fill=FIELD).pack(side="left", padx=10)
+        tk.Label(r3, text="gained since start", bg=PANEL, fg=MUTED,
+                 font=F(9)).pack(side="left")
+        self.mode_seg = Segmented(L, ["Single entry", "Multiple entries"],
+                                  self._update_mode_hint, width=350, height=38, parent_bg=PANEL)
+        self.mode_seg.pack(pady=(10, 4))
+        self.mode_hint = tk.Label(L, text="", bg=PANEL, fg=MUTED, font=F(9), wraplength=350,
+                                  justify="left", anchor="w")
+        self.mode_hint.pack(fill="x")
+        r4 = tk.Frame(L, bg=PANEL)
+        r4.pack(fill="x", pady=(10, 0))
+        tk.Label(r4, text="Max entries per person", bg=PANEL, fg=FG,
+                 font=F(10)).pack(side="left")
+        self.cap_var = tk.StringVar()
+        PillEntry(r4, textvariable=self.cap_var, width=80, height=34, parent_bg=PANEL,
+                  fill=FIELD).pack(side="left", padx=10)
+        tk.Label(r4, text="(optional)", bg=PANEL, fg=MUTED, font=F(9)).pack(side="left")
+        tk.Label(L, text="Exclude names", bg=PANEL, fg=FG, font=F(10)).pack(anchor="w",
+                                                                           pady=(10, 2))
+        self.excl_var = tk.StringVar()
+        PillEntry(L, textvariable=self.excl_var, width=350, height=34, parent_bg=PANEL,
+                  fill=FIELD).pack(fill="x")
+        tk.Label(L, text="comma separated, e.g. your own name, bots", bg=PANEL, fg=MUTED,
+                 font=F(9)).pack(anchor="w", pady=(2, 0))
+        tk.Label(L, text="Follow status, follow length and chat messages need a Twitch "
+                         "login and are planned for later.", bg=PANEL, fg=MUTED, font=F(9),
+                 wraplength=350, justify="left", anchor="w").pack(fill="x", pady=(12, 0))
+        PillButton(L, "Build entry list", self.build_entries, width=350, height=40,
+                   parent_bg=PANEL).pack(side="bottom", pady=(10, 0))
+        self._update_mode_hint(0)
+
+        # ---- right: wheel + winners, entries list
+        right = tk.Frame(p, bg=BASE)
+        right.grid(row=0, column=1, sticky="nsew", padx=(8, 28), pady=(0, 24))
+
+        draw = RoundPanel(right)
+        draw.configure(height=372)
+        draw.pack(fill="x")
+        D = draw.inner
+        D.columnconfigure(1, weight=1)
+        self.wheel = tk.Canvas(D, width=310, height=330, bg=PANEL, highlightthickness=0, bd=0)
+        self.wheel.grid(row=0, column=0, rowspan=2, sticky="n")
+        side = tk.Frame(D, bg=PANEL)
+        side.grid(row=0, column=1, sticky="nsew", padx=(14, 0))
+        rw = tk.Frame(side, bg=PANEL)
+        rw.pack(fill="x")
+        tk.Label(rw, text="Winners to draw", bg=PANEL, fg=FG, font=F(10)).pack(side="left")
+        self.nwin_var = tk.StringVar(value="3")
+        PillEntry(rw, textvariable=self.nwin_var, width=64, height=32, parent_bg=PANEL,
+                  fill=FIELD).pack(side="left", padx=10)
+        self.summary_var = tk.StringVar(value="Build the entry list first.")
+        tk.Label(side, textvariable=self.summary_var, bg=PANEL, fg=MUTED, font=F(9),
+                 anchor="w", wraplength=260, justify="left").pack(fill="x", pady=(8, 2))
+        tk.Label(side, text="WINNERS", bg=PANEL, fg=PINK, font=F(9, True)).pack(anchor="w",
+                                                                               pady=(6, 2))
+        self.winners_var = tk.StringVar(value="-")
+        tk.Label(side, textvariable=self.winners_var, bg=PANEL, fg=FG, font=F(11, True),
+                 anchor="nw", justify="left", height=4).pack(fill="x")
+        self.spin_btn = PillButton(side, "Spin the wheel", self.spin, width=250, height=38,
+                                   parent_bg=PANEL)
+        self.spin_btn.pack(pady=(6, 6))
+        self.instant_btn = PillButton(side, "Draw all instantly", self.draw_instant, width=250,
+                                      height=34, bg=FIELD_HI, hover=LINE, parent_bg=PANEL)
+        self.instant_btn.pack(pady=(0, 6))
+        r5 = tk.Frame(side, bg=PANEL)
+        r5.pack()
+        PillButton(r5, "Reset draw", self.reset_draw, width=120, height=32, bg=FIELD_HI,
+                   hover=LINE, parent_bg=PANEL).pack(side="left", padx=(0, 10))
+        PillButton(r5, "Copy list", self.copy_list, width=120, height=32, bg=FIELD_HI,
+                   hover=LINE, parent_bg=PANEL).pack(side="left")
+        self.wheel_note = tk.Label(D, text="", bg=PANEL, fg=MUTED, font=F(8),
+                                   anchor="w", wraplength=560, justify="left")
+        self.wheel_note.grid(row=2, column=0, columnspan=2, sticky="w")
+
+        entries = RoundPanel(right)
+        entries.pack(fill="both", expand=True, pady=(12, 0))
+        E = entries.inner
+        wrap = tk.Frame(E, bg=PANEL)
+        wrap.pack(fill="both", expand=True)
+        self.etree = ttk.Treeview(wrap, columns=("user", "gained", "entries"),
+                                  show="headings", selectmode="browse", height=4)
+        for c, t, w, a in (("user", "Qualified user", 260, "w"), ("gained", "Gained", 120, "center"),
+                           ("entries", "Entries", 90, "center")):
+            self.etree.heading(c, text=t)
+            self.etree.column(c, width=w, anchor=a, stretch=(c == "user"))
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=self.etree.yview)
+        self.etree.configure(yscrollcommand=sb.set)
+        self.etree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        self._wheel_placeholder()
+
+    # ---- giveaway: data
+    def load_start(self):
         res = self._read_snapshot()
         if res:
-            self.baseline, created = res
-            self.base_var.set("baseline: %s" % created)
+            self.start_data, created = res
+            self.start_lbl.configure(text="Start: %s (%d users)" % (created, len(self.start_data)),
+                                     fg=GOOD)
 
-    def calculate(self):
+    def load_end(self):
+        res = self._read_snapshot()
+        if res:
+            self.end_data, created = res
+            self.end_lbl.configure(text="End: %s (%d users)" % (created, len(self.end_data)),
+                                   fg=GOOD)
+
+    def use_current_as_end(self):
         if not self.current:
-            messagebox.showinfo("No data", "Scrape (or load) the current watchtime first.")
+            self.popup("No data", "Scrape or load data in the Watchtime tab first.")
             return
-        if not self.baseline:
-            messagebox.showinfo("No baseline", "Load your start snapshot first.")
-            return
-        self.mode = "gained"
-        self.refresh()
+        self.end_data = dict(self.current)
+        self.end_lbl.configure(text="End: data from Watchtime tab (%d users)" % len(self.end_data),
+                               fg=GOOD)
 
-    def show_all(self):
-        self.mode = "all"
-        self.refresh()
+    def _update_mode_hint(self, index):
+        if index == 0:
+            self.mode_hint.configure(
+                text="Everyone who reached the hours gets exactly 1 entry.")
+        else:
+            self.mode_hint.configure(
+                text="1 entry per full block of hours. Example with 4 hours: 12h = 3 entries, "
+                     "24h = 6 entries.")
 
-    def copy_names(self):
-        names = [n for n, _ in self.rows()]
-        if not names:
+    def build_entries(self):
+        if not self.start_data or not self.end_data:
+            self.popup("Snapshots missing",
+                       "Load the start snapshot and the end snapshot (or use the scraped data) first.",
+                       error=True)
             return
+        try:
+            hours = float(self.hours_var.get().replace(",", "."))
+            if hours <= 0:
+                raise ValueError
+        except ValueError:
+            self.popup("Invalid hours", "Enter the needed hours as a number, e.g. 4.", error=True)
+            return
+        cap = None
+        if self.cap_var.get().strip():
+            try:
+                cap = int(self.cap_var.get().strip())
+                if cap < 1:
+                    raise ValueError
+            except ValueError:
+                self.popup("Invalid max entries", "Enter a whole number or leave it empty.",
+                           error=True)
+                return
+        excluded = {n.strip().lower().lstrip("@") for n in self.excl_var.get().split(",")
+                    if n.strip()}
+        unit = hours * 60
+        multiple = self.mode_seg.index == 1
+        rows = []
+        for name, mins in self.end_data.items():
+            if name in excluded:
+                continue
+            gained = mins - self.start_data.get(name, 0)
+            if gained + 1e-6 < unit:
+                continue
+            entries = max(1, int(gained // unit + 1e-6)) if multiple else 1
+            if cap:
+                entries = min(entries, cap)
+            rows.append((name, gained, entries))
+        rows.sort(key=lambda r: (-r[1], r[0]))
+        self.entrants = rows
+        self.etree.delete(*self.etree.get_children())
+        for name, gained, entries in rows:
+            self.etree.insert("", "end", values=(name, fmt(gained), entries))
+        self.reset_draw()
+
+    # ---- giveaway: draw logic
+    def _n_winners(self):
+        try:
+            return max(1, int(self.nwin_var.get().strip()))
+        except ValueError:
+            return 3
+
+    def reset_draw(self):
+        if self.spinning:
+            return
+        self.pool = [(n, e) for n, _g, e in self.entrants]
+        self.winners = []
+        self._update_draw_labels()
+        self._wheel_preview()
+
+    def _update_draw_labels(self):
+        if not self.entrants:
+            self.summary_var.set("Nobody qualified with these conditions.")
+        else:
+            self.summary_var.set("%d people left \u00b7 %d entries in the pool"
+                                 % (len(self.pool), sum(e for _n, e in self.pool)))
+        self.winners_var.set("\n".join("%d.  %s" % (i, n) for i, n in enumerate(self.winners, 1))
+                             or "-")
+
+    def _pick_index(self):
+        weights = [e for _n, e in self.pool]
+        return self.rng.choices(range(len(self.pool)), weights=weights, k=1)[0]
+
+    def _slices_for(self, idx):
+        if len(self.pool) <= WHEEL_MAX:
+            self.wheel_note.configure(text="Slice size = number of entries.")
+            return list(self.pool), idx
+        others = [i for i in range(len(self.pool)) if i != idx]
+        sample = self.rng.sample(others, WHEEL_MAX - 1) + [idx]
+        self.rng.shuffle(sample)
+        self.wheel_note.configure(
+            text="Too many names for the wheel: it shows %d of %d names (visual only). "
+                 "The winner is drawn fairly from all entries." % (WHEEL_MAX, len(self.pool)))
+        return [(self.pool[i][0], 1) for i in sample], sample.index(idx)
+
+    def _can_draw(self):
+        if self.spinning:
+            return False
+        if not self.pool:
+            self.popup("Nothing to draw", "Build the entry list first (or everyone already won).")
+            return False
+        if len(self.winners) >= self._n_winners():
+            self.popup("Draw finished",
+                       "All winners were drawn. Press 'Reset draw' to start again.")
+            return False
+        return True
+
+    def spin(self):
+        if not self._can_draw():
+            return
+        idx = self._pick_index()
+        slices, widx = self._slices_for(idx)
+        self._wheel_setup(slices)
+        frac = self.rng.uniform(0.15, 0.85)
+        t = self.wheel_starts[widx] + self.wheel_spans[widx] * frac
+        target = (90 - t) % 360
+        start = self.rot % 360
+        total = 360 * self.rng.randint(5, 7) + ((target - start) % 360)
+        self.spinning = True
+        self.spin_btn.set_enabled(False)
+        self.instant_btn.set_enabled(False)
+        t0, dur = time.perf_counter(), 5.5
+
+        def step():
+            p = min(1.0, (time.perf_counter() - t0) / dur)
+            e = 1 - (1 - p) ** 3
+            self._wheel_rotate(start + total * e)
+            if p < 1:
+                self.after(16, step)
+            else:
+                self.rot = (start + total) % 360
+                self.winners.append(self.pool.pop(idx)[0])
+                self.spinning = False
+                self.spin_btn.set_enabled(True)
+                self.instant_btn.set_enabled(True)
+                self._update_draw_labels()
+
+        step()
+
+    def draw_instant(self):
+        if not self._can_draw():
+            return
+        while self.pool and len(self.winners) < self._n_winners():
+            idx = self._pick_index()
+            self.winners.append(self.pool.pop(idx)[0])
+        self._update_draw_labels()
+        self._wheel_preview()
+
+    def copy_list(self):
+        if not self.entrants:
+            self.popup("Nothing to copy", "Build the entry list first.")
+            return
+        lines = []
+        for name, _g, entries in self.entrants:
+            lines += [name] * entries
         self.clipboard_clear()
-        self.clipboard_append("\n".join(names))
-        self.status_var.set("Copied %d names to clipboard." % len(names))
+        self.clipboard_append("\n".join(lines))
+        self.summary_var.set("Copied %d lines (one per entry) to the clipboard." % len(lines))
+
+    # ---- wheel drawing
+    def _wheel_placeholder(self):
+        c = self.wheel
+        c.delete("all")
+        c.create_oval(WCX - WR, WCY - WR, WCX + WR, WCY + WR, fill=FIELD, outline=LINE, width=3)
+        c.create_text(WCX, WCY, text="Build the entry list\nto fill the wheel", fill=MUTED,
+                      font=F(11, True), justify="center")
+        c.create_polygon(WCX - 14, 4, WCX + 14, 4, WCX, 34, fill="white", outline=PINK, width=2)
+        self.wheel_slices, self.wheel_arcs, self.wheel_texts = [], [], []
+
+    def _wheel_preview(self):
+        if not self.pool:
+            self._wheel_placeholder()
+            return
+        if len(self.pool) <= WHEEL_MAX:
+            slices = list(self.pool)
+            self.wheel_note.configure(text="Slice size = number of entries.")
+        else:
+            sample = self.rng.sample(range(len(self.pool)), WHEEL_MAX)
+            slices = [(self.pool[i][0], 1) for i in sample]
+            self.wheel_note.configure(
+                text="Too many names for the wheel: it shows %d of %d names (visual only). "
+                     "The winner is drawn fairly from all entries." % (WHEEL_MAX, len(self.pool)))
+        self._wheel_setup(slices)
+
+    def _wheel_setup(self, slices):
+        c = self.wheel
+        c.delete("all")
+        self.wheel_slices = slices
+        total = float(sum(w for _n, w in slices)) or 1.0
+        self.wheel_starts, self.wheel_spans = [], []
+        a = 0.0
+        for _n, w in slices:
+            span = 360.0 * w / total
+            self.wheel_starts.append(a)
+            self.wheel_spans.append(span)
+            a += span
+        self.wheel_arcs, self.wheel_texts = [], []
+        for i, (name, _w) in enumerate(slices):
+            col = WHEEL_COLORS[i % len(WHEEL_COLORS)]
+            if len(slices) == 1:
+                arc = c.create_oval(WCX - WR, WCY - WR, WCX + WR, WCY + WR, fill=col,
+                                    outline=BASE, width=2)
+            else:
+                arc = c.create_arc(WCX - WR, WCY - WR, WCX + WR, WCY + WR, start=0,
+                                   extent=max(self.wheel_spans[i] - 0.01, 0.01), fill=col,
+                                   outline=BASE, width=2, style="pieslice")
+            self.wheel_arcs.append(arc)
+            txt = None
+            if self.wheel_spans[i] >= 9:
+                label = name if len(name) <= 13 else name[:12] + "\u2026"
+                txt = c.create_text(WCX, WCY, text=label, fill="white", angle=0,
+                                    font=F(9 if self.wheel_spans[i] >= 14 else 8, True))
+            self.wheel_texts.append(txt)
+        c.create_oval(WCX - 22, WCY - 22, WCX + 22, WCY + 22, fill=BASE, outline=PINK, width=3)
+        c.create_polygon(WCX - 14, 4, WCX + 14, 4, WCX, 36, fill="white", outline=PINK, width=2)
+        self._wheel_rotate(self.rot)
+
+    def _wheel_rotate(self, rot):
+        c = self.wheel
+        n = len(self.wheel_slices)
+        for i, arc in enumerate(self.wheel_arcs):
+            if n > 1:
+                c.itemconfigure(arc, start=(rot + self.wheel_starts[i]) % 360)
+            t = self.wheel_texts[i]
+            if t:
+                m = rot + self.wheel_starts[i] + self.wheel_spans[i] / 2.0
+                rad = math.radians(m)
+                r = WR * 0.62
+                x, y = WCX + r * math.cos(rad), WCY - r * math.sin(rad)
+                ang = m if math.cos(rad) >= 0 else m + 180
+                c.coords(t, x, y)
+                c.itemconfigure(t, angle=ang % 360)
 
 
 if __name__ == "__main__":
