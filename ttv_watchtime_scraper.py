@@ -8,6 +8,7 @@ Giveaway tab  : load start + end snapshot, set the conditions, spin the lucky wh
 
 
 Changelog:
+- 1.1.1: GUI overwork again, leaderboard two colored, twitch user link pop out button.
 - 1.1.0: GUI overwork, integrated giveaway with custom conditions and random picker.
 - 1.0.1: Smaller input boxes, scraping by chanel name, snapshot layout, user profile pop out.
 - 1.0.0: Initial version (Watchtime Leaderboard, snapshot up/download, calculator conditions).
@@ -23,7 +24,9 @@ import threading
 import time
 import tkinter as tk
 import urllib.error
+import urllib.parse
 import urllib.request
+import webbrowser
 from datetime import datetime
 from tkinter import filedialog, ttk
 
@@ -35,15 +38,18 @@ BASE = "#150a33"       # window background (dark purple)
 PANEL = "#1f1048"      # cards / panels
 FIELD = "#2b1766"      # inputs, inactive buttons
 FIELD_HI = "#3a2085"   # hover / secondary buttons
+ROW_ALT = "#1a0d3f"      # every second leaderboard row
+EDGE = "#2e1a6e"       # subtle border for dark buttons / panels
 LINE = "#4a2c9c"       # thin borders
 FG = "#f3ebff"
 MUTED = "#a999d6"
-PINK = "#e0489f"
-PINK_HI = "#f26cb8"
+PINK = "#c23a85"
+PINK_HI = "#d9529b"
 WARN = "#ffc15e"
 GOOD = "#7ee787"
 BAD = "#ff6b81"
-WHEEL_COLORS = ["#e0489f", "#6d28d9", "#c026d3", "#4c1d95", "#db2777", "#7c3aed", "#9d174d", "#a855f7"]
+WHEEL_COLORS = ["#c23a85", "#6d28d9", "#c026d3", "#4c1d95", "#db2777", "#7c3aed", "#9d174d", "#a855f7"]
+SECONDARY = dict(bg=BASE, hover=FIELD, outline=EDGE)   # dark buttons
 
 SORT_OPTIONS = [
     "Most watchtime first",
@@ -127,6 +133,7 @@ def scrape_worker(token, channel, q):
                 batch = data
             if not batch:
                 break
+            print(json.dumps(batch[0]))
 
             before = len(users)
             skipped = 0
@@ -170,11 +177,12 @@ def rrect(c, x1, y1, x2, y2, r, **kw):
 
 class PillButton(tk.Canvas):
     def __init__(self, parent, text, command, width=150, height=36, bg=PINK, hover=PINK_HI,
-                 fg="white", parent_bg=BASE, font=None):
+                 fg="white", parent_bg=BASE, font=None, outline=""):
         super().__init__(parent, width=width, height=height, bg=parent_bg,
                          highlightthickness=0, bd=0, cursor="hand2")
         self.label, self.command = text, command
         self.base, self.hover_col, self.fg = bg, hover, fg
+        self.edge = outline
         self.btn_font = font or F(10, True)
         self.enabled, self._hover = True, False
         self.bind("<Configure>", lambda e: self._draw())
@@ -198,7 +206,8 @@ class PillButton(tk.Canvas):
             col, fg = (self.hover_col if self._hover else self.base), self.fg
         else:
             col, fg = FIELD, MUTED
-        rrect(self, 1, 1, w - 1, h - 1, h / 2, fill=col, outline="")
+        rrect(self, 1, 1, w - 1, h - 1, h / 2, fill=col,
+             outline=self.edge if self.enabled else "", width=2)
         self.create_text(w / 2, h / 2, text=self.label, fill=fg, font=self.btn_font)
 
     def set_text(self, text):
@@ -294,7 +303,7 @@ class Segmented(tk.Canvas):
 class RoundPanel(tk.Canvas):
     """Rounded card. Put children into panel.inner."""
 
-    def __init__(self, parent, fill=PANEL, radius=22, pad=16, parent_bg=BASE):
+    def __init__(self, parent, fill=PANEL, radius=28, pad=18, parent_bg=BASE):
         super().__init__(parent, bg=parent_bg, highlightthickness=0, bd=0)
         self.fill, self.radius, self.pad = fill, radius, pad
         self.inner = tk.Frame(self, bg=fill)
@@ -304,8 +313,8 @@ class RoundPanel(tk.Canvas):
     def _draw(self, e):
         w, h = e.width, e.height
         self.delete("bg")
-        rrect(self, 1, 1, w - 1, h - 1, self.radius, fill=self.fill, outline=LINE,
-              width=2, tags="bg")
+        rrect(self, 1, 1, w - 1, h - 1, self.radius, fill=self.fill, outline=EDGE,
+              width=1, tags="bg")
         self.tag_lower("bg")
         self.itemconfigure(self._win, width=max(10, w - 2 * self.pad),
                            height=max(10, h - 2 * self.pad))
@@ -322,8 +331,8 @@ class App(tk.Tk):
             self.attributes("-transparentcolor", KEY)
         except tk.TclError:
             pass
-        self.geometry("1060x790+100+30")
-        self.minsize(980, 730)
+        self.geometry("1100x830+100+20")
+        self.minsize(1000, 770)
 
         # data
         self.current = {}            # latest scrape / loaded snapshot
@@ -381,15 +390,15 @@ class App(tk.Tk):
         self.bg.place(x=0, y=0, relwidth=1, relheight=1)
         self.bg.bind("<Configure>", self._draw_window)
         self.body = tk.Frame(self, bg=BASE)
-        self.body.place(x=9, y=9, relwidth=1, relheight=1, width=-18, height=-18)
+        self.body.place(x=22, y=22, relwidth=1, relheight=1, width=-44, height=-44)
 
         bar = tk.Frame(self.body, bg=BASE, height=40)
         bar.pack(fill="x")
         bar.pack_propagate(False)
         title = tk.Label(bar, text="\u25c6  Watchtime Snapshot", bg=BASE, fg=MUTED, font=F(9, True))
-        title.pack(side="left", padx=(18, 0))
+        title.pack(side="left", padx=(34, 0))
         ctrl = tk.Frame(bar, bg=BASE)
-        ctrl.pack(side="right", padx=(0, 12))
+        ctrl.pack(side="right", padx=(0, 30))
         for text, cmd, hover in (("\u2014", self.minimize, FIELD_HI),
                                  ("\u2610", self.toggle_max, FIELD_HI),
                                  ("\u2715", self.destroy, "#e11d48")):
@@ -422,8 +431,8 @@ class App(tk.Tk):
 
     def _draw_window(self, e):
         self.bg.delete("all")
-        rrect(self.bg, 1, 1, e.width - 1, e.height - 1, 0 if self._maxed else 26,
-              fill=BASE, outline=LINE, width=2)
+        rrect(self.bg, 1, 1, e.width - 1, e.height - 1, 0 if self._maxed else 64,
+              fill=BASE, outline="#241256", width=1)
 
     def _show_page(self, i):
         self.page_watch.pack_forget()
@@ -445,20 +454,30 @@ class App(tk.Tk):
         if self._maxed:
             return
         w0, h0, x0, y0 = self._rs
-        w = max(980, w0 + e.x_root - x0)
-        h = max(730, h0 + e.y_root - y0)
+        w = max(1000, w0 + e.x_root - x0)
+        h = max(770, h0 + e.y_root - y0)
         self.geometry("%dx%d" % (w, h))
 
     def minimize(self):
-        self._minimized = True
+        # A borderless window can't be minimized directly: give it a normal frame for a
+        # moment, iconify it, and restore the borderless look when it comes back.
+        self._min_state = "going"
         self.overrideredirect(False)
+        self.after(100, self._do_iconify)
+
+    def _do_iconify(self):
         self.iconify()
+        self.after(400, self._set_iconic)
+
+    def _set_iconic(self):
+        if getattr(self, "_min_state", None) == "going":
+            self._min_state = "iconic"
 
     def _on_map(self, e):
-        if e.widget is self and self._minimized:
-            self._minimized = False
+        if e.widget is self and getattr(self, "_min_state", None) == "iconic":
+            self._min_state = None
             self.overrideredirect(True)
-            self.after(20, self._fix_taskbar)
+            self.after(30, self._fix_taskbar)
 
     def _fix_taskbar(self):
         """Show the borderless window in the Windows taskbar."""
@@ -474,21 +493,40 @@ class App(tk.Tk):
         except Exception:  # noqa
             pass
 
+    def _work_area(self):
+        """Usable area (without taskbar) of the monitor the window is currently on."""
+        x, y, w, h = 0, 0, self.winfo_screenwidth(), self.winfo_screenheight()
+        if sys.platform == "win32":
+            try:
+                from ctypes import wintypes
+
+                class MONITORINFO(ctypes.Structure):
+                    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+                user32 = ctypes.windll.user32
+                user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+                user32.MonitorFromPoint.restype = wintypes.HMONITOR
+                user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+                cx = self.winfo_x() + self.winfo_width() // 2
+                cy = self.winfo_y() + self.winfo_height() // 2
+                mon = user32.MonitorFromPoint(wintypes.POINT(cx, cy), 2)  # nearest monitor
+                info = MONITORINFO()
+                info.cbSize = ctypes.sizeof(MONITORINFO)
+                if user32.GetMonitorInfoW(mon, ctypes.byref(info)):
+                    r = info.rcWork
+                    x, y, w, h = r.left, r.top, r.right - r.left, r.bottom - r.top
+            except Exception:  # noqa
+                pass
+        return x, y, w, h
+
     def toggle_max(self):
         if self._maxed:
             self.geometry(self._normal_geom)
             self._maxed = False
         else:
             self._normal_geom = self.geometry()
-            x, y, w, h = 0, 0, self.winfo_screenwidth(), self.winfo_screenheight()
-            if sys.platform == "win32":
-                try:
-                    from ctypes import wintypes
-                    rect = wintypes.RECT()
-                    ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)
-                    x, y, w, h = rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
-                except Exception:  # noqa
-                    pass
+            x, y, w, h = self._work_area()
             self.geometry("%dx%d+%d+%d" % (w, h, x, y))
             self._maxed = True
 
@@ -519,32 +557,26 @@ class App(tk.Tk):
     def _build_watch_page(self):
         p = self.page_watch
         top = tk.Frame(p, bg=BASE)
-        top.pack(fill="x", padx=28)
-        top.columnconfigure(1, weight=1)
+        top.pack(pady=(0, 4))
 
-        # row 0: channel name + status square
-        tk.Label(top, text="Channel name", bg=BASE, fg=FG, font=F(10, True), width=14,
+        # row 0: channel name + scrape button (Enter in the input also scrapes)
+        tk.Label(top, text="Channel name:", bg=BASE, fg=FG, font=F(10, True), width=14,
                  anchor="w").grid(row=0, column=0, sticky="w", pady=6)
         self.channel_var = tk.StringVar()
-        PillEntry(top, textvariable=self.channel_var).grid(row=0, column=1, sticky="ew",
-                                                           padx=(0, 16), pady=6)
-        f = tk.Frame(top, bg=BASE, width=330, height=30)
-        f.grid(row=0, column=2, sticky="w")
-        f.grid_propagate(False)
-        self.chan_sq = tk.Canvas(f, width=18, height=18, bg=BASE, highlightthickness=0)
-        self.chan_sq.pack(side="left", pady=6)
-        self.chan_sq_item = rrect(self.chan_sq, 1, 1, 17, 17, 5, fill=MUTED, outline="")
-        self.chan_status = tk.StringVar(value="Not checked yet")
-        tk.Label(f, textvariable=self.chan_status, bg=BASE, fg=MUTED, font=F(9),
-                 anchor="w").pack(side="left", padx=8)
+        self.channel_input = PillEntry(top, textvariable=self.channel_var, width=500)
+        self.channel_input.grid(row=0, column=1, padx=(0, 16), pady=6)
+        self.channel_input.entry.bind("<Return>", lambda e: self.start_scrape())
+        self.scrape_btn = PillButton(top, "Scrape watchtime", self.start_scrape,
+                                     width=190, height=38)
+        self.scrape_btn.grid(row=0, column=2, sticky="w")
 
         # row 1: JWT token + warning triangle
-        tk.Label(top, text="JWT token", bg=BASE, fg=FG, font=F(10, True), width=14,
+        tk.Label(top, text="JWT token:", bg=BASE, fg=FG, font=F(10, True), width=14,
                  anchor="w").grid(row=1, column=0, sticky="w", pady=6)
         self.token_var = tk.StringVar()
-        PillEntry(top, textvariable=self.token_var, reveal=True).grid(
-            row=1, column=1, sticky="ew", padx=(0, 16), pady=6)
-        f2 = tk.Frame(top, bg=BASE, width=330, height=40)
+        PillEntry(top, textvariable=self.token_var, reveal=True, width=500).grid(
+            row=1, column=1, padx=(0, 16), pady=6)
+        f2 = tk.Frame(top, bg=BASE, width=240, height=44)
         f2.grid(row=1, column=2, sticky="w")
         f2.grid_propagate(False)
         tri = tk.Canvas(f2, width=24, height=22, bg=BASE, highlightthickness=0)
@@ -552,8 +584,8 @@ class App(tk.Tk):
         tri.create_polygon(12, 2, 22, 20, 2, 20, fill=WARN, outline=WARN, width=2,
                            joinstyle="round")
         tri.create_text(12, 14, text="!", fill=BASE, font=F(9, True))
-        tk.Label(f2, text="Only needed if the watchtime leaderboard is not public",
-                 bg=BASE, fg=WARN, font=F(9), wraplength=280, justify="left",
+        tk.Label(f2, text="Only needed if the watchtime\nleaderboard is not public!",
+                 bg=BASE, fg=WARN, font=F(9), justify="left",
                  anchor="w").pack(side="left", padx=8)
 
         # main panel
@@ -562,6 +594,8 @@ class App(tk.Tk):
         inner = panel.inner
         bar = tk.Frame(inner, bg=PANEL)
         bar.pack(fill="x", pady=(0, 10))
+        bar = tk.Frame(bar, bg=PANEL)
+        bar.pack()
         tk.Label(bar, text="Search", bg=PANEL, fg=MUTED, font=F(10)).pack(side="left")
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *_: self.refresh())
@@ -575,13 +609,14 @@ class App(tk.Tk):
         cb.bind("<<ComboboxSelected>>", lambda _e: self.refresh())
         self.count_var = tk.StringVar(value="0 users")
         tk.Label(bar, textvariable=self.count_var, bg=PANEL, fg=MUTED,
-                 font=F(10)).pack(side="right")
+                 font=F(10)).pack(side="left", padx=(20, 0))
 
         wrap = tk.Frame(inner, bg=PANEL)
         wrap.pack(fill="both", expand=True)
-        cols = ("rank", "user", "time", "minutes")
+        cols = ("rank", "user", "link", "time", "minutes")
         self.tree = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="browse")
-        for c, t, w, a in (("rank", "#", 70, "center"), ("user", "Username", 340, "w"),
+        for c, t, w, a in (("rank", "#", 70, "center"), ("user", "Username", 300, "w"),
+                           ("link", "Twitch", 80, "center"),
                            ("time", "Watchtime", 150, "center"),
                            ("minutes", "Minutes", 110, "center")):
             self.tree.heading(c, text=t)
@@ -590,30 +625,29 @@ class App(tk.Tk):
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+        self.tree.tag_configure("alt", background=ROW_ALT)
+        self.tree.bind("<Button-1>", self._on_tree_click)
+        self.tree.bind("<Motion>", self._on_tree_motion)
+        self.bind_all("<Button-1>", self._deselect_on_outside_click, add="+")
 
-        # bottom row: scrape + progress | load + save
+        # bottom row: save + load on the left, progress next to them
         bottom = tk.Frame(p, bg=BASE)
-        bottom.pack(fill="x", padx=(28, 40), pady=(0, 24))
-        self.scrape_btn = PillButton(bottom, "Scrape watchtime", self.start_scrape,
-                                     width=180, height=40)
-        self.scrape_btn.pack(side="left")
+        bottom.pack(fill="x", padx=28, pady=(0, 24))
         PillButton(bottom, "Save snapshot", self.save_snapshot, width=150, height=40,
-                   bg=FIELD_HI, hover=LINE).pack(side="right")
+                   **SECONDARY).pack(side="left")
         PillButton(bottom, "Load snapshot", self.load_snapshot, width=150, height=40,
-                   bg=FIELD_HI, hover=LINE).pack(side="right", padx=(0, 10))
+                   **SECONDARY).pack(side="left", padx=(10, 0))
         mid = tk.Frame(bottom, bg=BASE)
-        mid.pack(side="left", fill="x", expand=True, padx=18)
+        mid.pack(side="left", fill="x", expand=True, padx=(20, 24))
         self.progress = ttk.Progressbar(mid, mode="determinate")
         self.progress.pack(fill="x", pady=(4, 2))
         self.status_var = tk.StringVar(value="Ready.")
         tk.Label(mid, textvariable=self.status_var, bg=BASE, fg=MUTED, font=F(9),
                  anchor="w").pack(fill="x")
 
-    def set_chan(self, text, color):
-        self.chan_status.set(text)
-        self.chan_sq.itemconfigure(self.chan_sq_item, fill=color)
-
     def start_scrape(self):
+        if not self.scrape_btn.enabled:
+            return
         token = self.token_var.get().strip()
         channel = self.channel_var.get().strip()
         if not token and not channel:
@@ -625,7 +659,6 @@ class App(tk.Tk):
         self.progress.configure(mode="indeterminate")
         self.progress.start(12)
         self.status_var.set("Connecting...")
-        self.set_chan("Looking up channel...", PINK)
         threading.Thread(target=scrape_worker, args=(token, channel, self.q),
                          daemon=True).start()
 
@@ -650,14 +683,12 @@ class App(tk.Tk):
                     self.progress.configure(mode="determinate", maximum=100, value=100)
                     self.current = users
                     self.status_var.set("Done - %d users scraped." % len(users))
-                    self.set_chan("Channel found (%d users)" % len(users), GOOD)
                     self.scrape_btn.set_enabled(True)
                     self.refresh()
                 elif kind == "error":
                     self.progress.stop()
                     self.progress.configure(mode="determinate", value=0)
                     self.status_var.set("Error.")
-                    self.set_chan("Failed - see message", BAD)
                     self.scrape_btn.set_enabled(True)
                     self.popup("Scrape failed", msg[1], error=True)
         except queue.Empty:
@@ -686,8 +717,37 @@ class App(tk.Tk):
         self.tree.delete(*self.tree.get_children())
         items = self.rows()
         for i, (name, mins) in enumerate(items, 1):
-            self.tree.insert("", "end", values=(i, name, fmt(mins), int(round(mins))))
+            self.tree.insert("", "end", iid=name,
+                             values=(i, name, "\u2197", fmt(mins), int(round(mins))),
+                             tags=("alt",) if i % 2 == 0 else ())
         self.count_var.set("%d users" % len(items))
+
+    def _on_tree_click(self, e):
+        tree = self.tree
+        if tree.identify_region(e.x, e.y) in ("heading", "separator"):
+            return None
+        row = tree.identify_row(e.y)           # row id = the username
+        if row and tree.identify_column(e.x) == "#3":      # pop-out column
+            webbrowser.open("https://twitch.tv/" + urllib.parse.quote(row, safe=""))
+            return "break"
+        if not row:                                         # click on empty space
+            tree.selection_remove(*tree.selection())
+            return "break"
+        if row in tree.selection():                         # click on selected row again
+            tree.selection_remove(row)
+            return "break"
+        return None
+
+    def _on_tree_motion(self, e):
+        over = (self.tree.identify_region(e.x, e.y) == "cell"
+                and self.tree.identify_column(e.x) == "#3")
+        self.tree.configure(cursor="hand2" if over else "")
+
+    def _deselect_on_outside_click(self, e):
+        if e.widget is self.tree or isinstance(e.widget, ttk.Scrollbar):
+            return
+        if self.tree.selection():
+            self.tree.selection_remove(*self.tree.selection())
 
     # snapshots
     def save_snapshot(self):
@@ -739,30 +799,31 @@ class App(tk.Tk):
         L = left.inner
 
         def section(text):
-            tk.Label(L, text=text, bg=PANEL, fg=PINK, font=F(9, True)).pack(anchor="w",
-                                                                           pady=(10, 4))
+            tk.Label(L, text=text, bg=PANEL, fg=PINK, font=F(9, True)).pack(pady=(10, 4))
 
         section("1 \u00b7 SNAPSHOTS")
         r1 = tk.Frame(L, bg=PANEL)
-        r1.pack(fill="x")
+        r1.pack()
         PillButton(r1, "Load start snapshot", self.load_start, width=190, height=34,
-                   bg=FIELD_HI, hover=LINE, parent_bg=PANEL).pack(side="left")
+                   **SECONDARY, parent_bg=PANEL).pack(side="left")
         self.start_lbl = tk.Label(L, text="Start: not loaded", bg=PANEL, fg=MUTED,
                                   font=F(9), anchor="w")
+        self.start_lbl.configure(anchor="center")
         self.start_lbl.pack(fill="x", pady=(2, 6))
         r2 = tk.Frame(L, bg=PANEL)
-        r2.pack(fill="x")
+        r2.pack()
         PillButton(r2, "Load end snapshot", self.load_end, width=170, height=34,
-                   bg=FIELD_HI, hover=LINE, parent_bg=PANEL).pack(side="left")
+                   **SECONDARY, parent_bg=PANEL).pack(side="left")
         PillButton(r2, "Use scraped data", self.use_current_as_end, width=150, height=34,
-                   bg=FIELD_HI, hover=LINE, parent_bg=PANEL).pack(side="left", padx=8)
+                   **SECONDARY, parent_bg=PANEL).pack(side="left", padx=8)
         self.end_lbl = tk.Label(L, text="End: not loaded", bg=PANEL, fg=MUTED, font=F(9),
                                 anchor="w")
+        self.end_lbl.configure(anchor="center")
         self.end_lbl.pack(fill="x", pady=(2, 0))
 
         section("2 \u00b7 CONDITIONS")
         r3 = tk.Frame(L, bg=PANEL)
-        r3.pack(fill="x")
+        r3.pack()
         tk.Label(r3, text="Hours needed", bg=PANEL, fg=FG, font=F(10)).pack(side="left")
         self.hours_var = tk.StringVar(value="4")
         PillEntry(r3, textvariable=self.hours_var, width=80, height=34, parent_bg=PANEL,
@@ -774,25 +835,34 @@ class App(tk.Tk):
         self.mode_seg.pack(pady=(10, 4))
         self.mode_hint = tk.Label(L, text="", bg=PANEL, fg=MUTED, font=F(9), wraplength=350,
                                   justify="left", anchor="w")
+        self.mode_hint.configure(anchor="center", justify="center")
         self.mode_hint.pack(fill="x")
         r4 = tk.Frame(L, bg=PANEL)
-        r4.pack(fill="x", pady=(10, 0))
+        r4.pack(pady=(10, 0))
         tk.Label(r4, text="Max entries per person", bg=PANEL, fg=FG,
                  font=F(10)).pack(side="left")
         self.cap_var = tk.StringVar()
         PillEntry(r4, textvariable=self.cap_var, width=80, height=34, parent_bg=PANEL,
                   fill=FIELD).pack(side="left", padx=10)
         tk.Label(r4, text="(optional)", bg=PANEL, fg=MUTED, font=F(9)).pack(side="left")
-        tk.Label(L, text="Exclude names", bg=PANEL, fg=FG, font=F(10)).pack(anchor="w",
-                                                                           pady=(10, 2))
+        tk.Label(L, text="Names not in start snapshot", bg=PANEL, fg=FG,
+                 font=F(10)).pack(pady=(10, 2))
+        self.new_seg = Segmented(L, ["Auto-check", "Exclude"], self._update_new_hint,
+                                 width=350, height=34, parent_bg=PANEL)
+        self.new_seg.pack()
+        self.new_hint = tk.Label(L, text="", bg=PANEL, fg=MUTED, font=F(9), wraplength=350,
+                                 justify="center")
+        self.new_hint.pack(fill="x")
+        self._update_new_hint(0)
+        tk.Label(L, text="Exclude names", bg=PANEL, fg=FG, font=F(10)).pack(pady=(10, 2))
         self.excl_var = tk.StringVar()
         PillEntry(L, textvariable=self.excl_var, width=350, height=34, parent_bg=PANEL,
                   fill=FIELD).pack(fill="x")
         tk.Label(L, text="comma separated, e.g. your own name, bots", bg=PANEL, fg=MUTED,
-                 font=F(9)).pack(anchor="w", pady=(2, 0))
+                 font=F(9)).pack(pady=(2, 0))
         tk.Label(L, text="Follow status, follow length and chat messages need a Twitch "
                          "login and are planned for later.", bg=PANEL, fg=MUTED, font=F(9),
-                 wraplength=350, justify="left", anchor="w").pack(fill="x", pady=(12, 0))
+                 wraplength=350, justify="center", anchor="center").pack(fill="x", pady=(12, 0))
         PillButton(L, "Build entry list", self.build_entries, width=350, height=40,
                    parent_bg=PANEL).pack(side="bottom", pady=(10, 0))
         self._update_mode_hint(0)
@@ -811,34 +881,31 @@ class App(tk.Tk):
         side = tk.Frame(D, bg=PANEL)
         side.grid(row=0, column=1, sticky="nsew", padx=(14, 0))
         rw = tk.Frame(side, bg=PANEL)
-        rw.pack(fill="x")
+        rw.pack()
         tk.Label(rw, text="Winners to draw", bg=PANEL, fg=FG, font=F(10)).pack(side="left")
         self.nwin_var = tk.StringVar(value="3")
         PillEntry(rw, textvariable=self.nwin_var, width=64, height=32, parent_bg=PANEL,
                   fill=FIELD).pack(side="left", padx=10)
         self.summary_var = tk.StringVar(value="Build the entry list first.")
         tk.Label(side, textvariable=self.summary_var, bg=PANEL, fg=MUTED, font=F(9),
-                 anchor="w", wraplength=260, justify="left").pack(fill="x", pady=(8, 2))
-        tk.Label(side, text="WINNERS", bg=PANEL, fg=PINK, font=F(9, True)).pack(anchor="w",
-                                                                               pady=(6, 2))
+                 anchor="center", wraplength=260, justify="center").pack(fill="x", pady=(8, 2))
+        tk.Label(side, text="WINNERS", bg=PANEL, fg=PINK, font=F(9, True)).pack(pady=(6, 2))
         self.winners_var = tk.StringVar(value="-")
         tk.Label(side, textvariable=self.winners_var, bg=PANEL, fg=FG, font=F(11, True),
-                 anchor="nw", justify="left", height=4).pack(fill="x")
+                 anchor="n", justify="center", height=4).pack(fill="x")
         self.spin_btn = PillButton(side, "Spin the wheel", self.spin, width=250, height=38,
                                    parent_bg=PANEL)
         self.spin_btn.pack(pady=(6, 6))
         self.instant_btn = PillButton(side, "Draw all instantly", self.draw_instant, width=250,
-                                      height=34, bg=FIELD_HI, hover=LINE, parent_bg=PANEL)
+                                      height=34, **SECONDARY, parent_bg=PANEL)
         self.instant_btn.pack(pady=(0, 6))
         r5 = tk.Frame(side, bg=PANEL)
         r5.pack()
-        PillButton(r5, "Reset draw", self.reset_draw, width=120, height=32, bg=FIELD_HI,
-                   hover=LINE, parent_bg=PANEL).pack(side="left", padx=(0, 10))
-        PillButton(r5, "Copy list", self.copy_list, width=120, height=32, bg=FIELD_HI,
-                   hover=LINE, parent_bg=PANEL).pack(side="left")
+        PillButton(r5, "Reset draw", self.reset_draw, width=120, height=32, **SECONDARY, parent_bg=PANEL).pack(side="left", padx=(0, 10))
+        PillButton(r5, "Copy list", self.copy_list, width=120, height=32, **SECONDARY, parent_bg=PANEL).pack(side="left")
         self.wheel_note = tk.Label(D, text="", bg=PANEL, fg=MUTED, font=F(8),
-                                   anchor="w", wraplength=560, justify="left")
-        self.wheel_note.grid(row=2, column=0, columnspan=2, sticky="w")
+                                   anchor="center", wraplength=560, justify="center")
+        self.wheel_note.grid(row=2, column=0, columnspan=2, sticky="ew")
 
         entries = RoundPanel(right)
         entries.pack(fill="both", expand=True, pady=(12, 0))
@@ -890,6 +957,45 @@ class App(tk.Tk):
                 text="1 entry per full block of hours. Example with 4 hours: 12h = 3 entries, "
                      "24h = 6 entries.")
 
+    def _update_new_hint(self, index):
+        if index == 0:
+            self.new_hint.configure(
+                text="Allowed only if their total watchtime is not more than the streams of "
+                     "this period (found automatically). Blocks renamed accounts with big totals.")
+        else:
+            self.new_hint.configure(
+                text="Anyone not in the start snapshot gets no entries "
+                     "(strictest, safest against renamed accounts).")
+
+    @staticmethod
+    def _compute_entries(start, end, unit, multiple, cap, excluded, strict):
+        """Returns (rows, blocked, stream_min). rows = [(name, gained_min, entries)]."""
+        # Everyone who is in BOTH snapshots can be measured properly. The most any of them
+        # gained equals the stream time of the period (+10 min: watchtime counts in 10 min steps).
+        known = [m - start[n] for n, m in end.items() if n in start]
+        stream_min = (max(known) if known else 0) + 10
+        rows, blocked = [], []
+        for name, mins in end.items():
+            if name in excluded:
+                continue
+            if name in start:
+                gained = mins - start[name]
+            else:
+                # New name: no starting value, so its whole watchtime would count as "gained".
+                # Renamed accounts look exactly like this, so it gets checked.
+                if mins + 1e-6 >= unit and (strict or mins > stream_min):
+                    blocked.append((name, mins))
+                    continue
+                gained = mins
+            if gained + 1e-6 < unit:
+                continue
+            entries = max(1, int(gained // unit + 1e-6)) if multiple else 1
+            if cap:
+                entries = min(entries, cap)
+            rows.append((name, gained, entries))
+        rows.sort(key=lambda r: (-r[1], r[0]))
+        return rows, blocked, stream_min
+
     def build_entries(self):
         if not self.start_data or not self.end_data:
             self.popup("Snapshots missing",
@@ -915,25 +1021,29 @@ class App(tk.Tk):
                 return
         excluded = {n.strip().lower().lstrip("@") for n in self.excl_var.get().split(",")
                     if n.strip()}
-        unit = hours * 60
-        multiple = self.mode_seg.index == 1
-        rows = []
-        for name, mins in self.end_data.items():
-            if name in excluded:
-                continue
-            gained = mins - self.start_data.get(name, 0)
-            if gained + 1e-6 < unit:
-                continue
-            entries = max(1, int(gained // unit + 1e-6)) if multiple else 1
-            if cap:
-                entries = min(entries, cap)
-            rows.append((name, gained, entries))
-        rows.sort(key=lambda r: (-r[1], r[0]))
+        strict = self.new_seg.index == 1
+        rows, blocked, stream_min = self._compute_entries(
+            self.start_data, self.end_data, hours * 60, self.mode_seg.index == 1, cap,
+            excluded, strict)
         self.entrants = rows
         self.etree.delete(*self.etree.get_children())
+        ncols = len(self.etree["columns"])
         for name, gained, entries in rows:
-            self.etree.insert("", "end", values=(name, fmt(gained), entries))
+            note = "\u26a0 new name" if name not in self.start_data else ""
+            self.etree.insert("", "end", values=(name, fmt(gained), entries, note)[:ncols])
         self.reset_draw()
+        if blocked:
+            blocked.sort(key=lambda x: -x[1])
+            shown = ", ".join("%s (%s)" % (n, fmt(m)) for n, m in blocked[:5])
+            more = " and %d more" % (len(blocked) - 5) if len(blocked) > 5 else ""
+            if strict:
+                why = "New names are excluded (your setting)."
+            else:
+                why = ("Their total watchtime is more than all streams of this period "
+                       "(about %s), so it can't be new - likely renamed accounts or "
+                       "watchtime that was added." % fmt(stream_min - 10))
+            self.popup("New names not counted",
+                       "%d new names were left out.\n%s\n%s%s" % (len(blocked), why, shown, more))
 
     # ---- giveaway: draw logic
     def _n_winners(self):
